@@ -2,14 +2,14 @@ import Map "mo:core/Map";
 import Runtime "mo:core/Runtime";
 import Principal "mo:core/Principal";
 import List "mo:core/List";
-import Migration "migration";
+
 import OutCall "http-outcalls/outcall";
 import Iter "mo:core/Iter";
 import Nat "mo:core/Nat";
 import Array "mo:core/Array";
 import Text "mo:core/Text";
 
-(with migration = Migration.run)
+
 actor {
   type AnalysisResult = {
     verdict : Text; // "Real", "Fake", or "Suspicious"

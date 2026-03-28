@@ -3,9 +3,17 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
-import { Brain, Globe, Loader2, Search } from "lucide-react";
+import {
+  Brain,
+  Globe,
+  ImageIcon,
+  Loader2,
+  Search,
+  Upload,
+  X,
+} from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { useActor } from "../hooks/useActor";
 import type { AnalysisResultData } from "./ResultCard";
@@ -18,6 +26,12 @@ const SAMPLE_REAL =
   "According to a new study published in the New England Journal of Medicine, researchers at Johns Hopkins University have found evidence that a modified mRNA vaccine demonstrates 94% efficacy against severe illness. The research, conducted over 18 months with data from 45,000 participants, was reviewed by independent scientists. The university published these findings following rigorous peer review and FDA oversight.";
 
 const SAMPLE_URL = "https://www.bbc.com/news/science-environment";
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 export function DemoSection() {
   const { actor } = useActor();
@@ -32,15 +46,28 @@ export function DemoSection() {
   const [urlResult, setUrlResult] = useState<AnalysisResultData | null>(null);
   const [urlLoading, setUrlLoading] = useState(false);
 
+  // Image tab
+  const [imageFile, setImageFile] = useState<File | null>(null);
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [imageResult, setImageResult] = useState<AnalysisResultData | null>(
+    null,
+  );
+  const [imageAnalysisNote, setImageAnalysisNote] = useState<string | null>(
+    null,
+  );
+  const [imageLoading, setImageLoading] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
   const checkApiKey = () => {
     const key = localStorage.getItem("tl-gemini-key");
     if (!key) {
       toast.error("Please set your Gemini API key first", {
         description: 'Click the "Set API Key" button in the navbar',
       });
-      return false;
+      return null;
     }
-    return true;
+    return key;
   };
 
   const handleAnalyzeText = async () => {
@@ -96,6 +123,145 @@ export function DemoSection() {
     }
   };
 
+  const handleImageSelect = (file: File) => {
+    if (!file.type.startsWith("image/")) {
+      toast.error("Please select an image file");
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      toast.error("Image must be under 20MB");
+      return;
+    }
+    setImageFile(file);
+    setImageResult(null);
+    setImageAnalysisNote(null);
+    const reader = new FileReader();
+    reader.onload = (e) => setImagePreview(e.target?.result as string);
+    reader.readAsDataURL(file);
+  };
+
+  const handleImageClear = () => {
+    setImageFile(null);
+    setImagePreview(null);
+    setImageResult(null);
+    setImageAnalysisNote(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files[0];
+    if (file) handleImageSelect(file);
+  };
+
+  const handleAnalyzeImage = async () => {
+    if (!imageFile) return;
+    const apiKey = checkApiKey();
+    if (!apiKey) return;
+
+    setImageLoading(true);
+    setImageResult(null);
+    setImageAnalysisNote(null);
+
+    try {
+      const base64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const result = e.target?.result as string;
+          resolve(result.split(",")[1]);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(imageFile);
+      });
+
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: imageFile.type,
+                      data: base64,
+                    },
+                  },
+                  {
+                    text: 'You are a misinformation detection AI. Analyze this image carefully. If it contains text (like a news article, screenshot, or social media post), extract and fact-check the content. Also assess whether the image itself appears manipulated, AI-generated, or doctored. Respond ONLY with valid JSON in this exact format: {"verdict": "REAL|FAKE|SUSPICIOUS", "confidenceScore": 0-100, "credibilityScore": 0-100, "explanation": "...", "keyIndicators": ["..."], "factSources": ["..."], "imageAnalysis": "brief note on whether image appears manipulated"}',
+                  },
+                ],
+              },
+            ],
+            generationConfig: { temperature: 0.1 },
+          }),
+        },
+      );
+
+      if (!response.ok) {
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(
+          (errData as { error?: { message?: string } })?.error?.message ||
+            `API error: ${response.status}`,
+        );
+      }
+
+      const data = await response.json();
+      const rawText: string =
+        (
+          data as {
+            candidates?: { content?: { parts?: { text?: string }[] } }[];
+          }
+        )?.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+
+      const cleaned = rawText
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/```\s*$/i, "")
+        .trim();
+
+      const parsed = JSON.parse(cleaned) as {
+        verdict?: string;
+        confidenceScore?: number;
+        credibilityScore?: number;
+        explanation?: string;
+        keyIndicators?: string[];
+        factSources?: string[];
+        imageAnalysis?: string;
+      };
+
+      const result: AnalysisResultData = {
+        verdict: parsed.verdict ?? "SUSPICIOUS",
+        confidenceScore: BigInt(
+          Math.round(Number(parsed.confidenceScore ?? 50)),
+        ),
+        credibilityScore: BigInt(
+          Math.round(Number(parsed.credibilityScore ?? 50)),
+        ),
+        explanation: parsed.explanation ?? "Analysis complete.",
+        keyIndicators: Array.isArray(parsed.keyIndicators)
+          ? parsed.keyIndicators
+          : [],
+        factSources: Array.isArray(parsed.factSources)
+          ? parsed.factSources
+          : [],
+        timestamp: BigInt(Date.now()),
+      };
+
+      setImageResult(result);
+      if (parsed.imageAnalysis) setImageAnalysisNote(parsed.imageAnalysis);
+    } catch (err) {
+      toast.error(
+        `Image analysis failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setImageLoading(false);
+    }
+  };
+
   return (
     <section
       id="demo"
@@ -120,15 +286,15 @@ export function DemoSection() {
             Try It <span className="gradient-text">Live</span>
           </h2>
           <p className="text-muted-foreground max-w-xl mx-auto">
-            Paste news text or a URL and get an instant AI-powered credibility
-            analysis powered by Google Gemini.
+            Paste news text, a URL, or upload an image and get an instant
+            AI-powered credibility analysis powered by Google Gemini.
           </p>
         </div>
 
         <Tabs defaultValue="text" className="w-full">
           <TabsList
             data-ocid="demo.tabs"
-            className="grid w-full grid-cols-2 max-w-sm mx-auto mb-10 bg-muted/50 border border-border rounded-xl p-1 h-auto"
+            className="grid w-full grid-cols-3 max-w-lg mx-auto mb-10 bg-muted/50 border border-border rounded-xl p-1 h-auto"
           >
             <TabsTrigger
               value="text"
@@ -143,6 +309,13 @@ export function DemoSection() {
               className="rounded-lg py-2 text-sm font-semibold data-[state=active]:bg-card data-[state=active]:text-foreground data-[state=active]:shadow-sm"
             >
               <Globe className="w-3.5 h-3.5 mr-1.5" /> Analyze URL
+            </TabsTrigger>
+            <TabsTrigger
+              value="image"
+              data-ocid="demo.image.tab"
+              className="rounded-lg py-2 text-sm font-semibold data-[state=active]:bg-card data-[state=active]:text-foreground data-[state=active]:shadow-sm"
+            >
+              <ImageIcon className="w-3.5 h-3.5 mr-1.5" /> Analyze Image
             </TabsTrigger>
           </TabsList>
 
@@ -400,6 +573,236 @@ export function DemoSection() {
                         input={urlInput}
                         onReset={() => setUrlResult(null)}
                       />
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            </div>
+          </TabsContent>
+
+          {/* ── Image Tab ── */}
+          <TabsContent value="image">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+              {/* Left: Upload */}
+              <div className="space-y-4">
+                <div className="glass-card rounded-2xl p-6 space-y-4 border border-border">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-widest text-muted-foreground">
+                      Upload Image
+                    </span>
+                    {imageFile && (
+                      <button
+                        type="button"
+                        data-ocid="demo.image.clear_button"
+                        onClick={handleImageClear}
+                        className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 transition-colors"
+                      >
+                        <X className="w-3 h-3" /> Clear
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Hidden file input */}
+                  <input
+                    ref={fileInputRef}
+                    id="image-upload"
+                    type="file"
+                    accept="image/*"
+                    data-ocid="demo.image.upload_button"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) handleImageSelect(file);
+                    }}
+                  />
+
+                  {/* Drop zone: label wraps the hidden input for semantic click */}
+                  <label
+                    htmlFor={imageFile ? undefined : "image-upload"}
+                    data-ocid="demo.image.dropzone"
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setIsDragging(true);
+                    }}
+                    onDragLeave={() => setIsDragging(false)}
+                    onDrop={handleDrop}
+                    className={`block relative rounded-xl border-2 border-dashed transition-all overflow-hidden ${
+                      imageFile
+                        ? "border-primary/40 cursor-default"
+                        : isDragging
+                          ? "border-primary bg-primary/5 cursor-pointer"
+                          : "border-border hover:border-primary/40 cursor-pointer"
+                    }`}
+                    style={{ minHeight: imageFile ? "auto" : "200px" }}
+                  >
+                    {imagePreview ? (
+                      <img
+                        src={imagePreview}
+                        alt="Uploaded preview"
+                        className="w-full object-contain rounded-xl"
+                        style={{ maxHeight: "200px" }}
+                      />
+                    ) : (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6">
+                        <div
+                          className={`w-14 h-14 rounded-full flex items-center justify-center transition-colors ${
+                            isDragging ? "bg-primary/20" : "bg-muted"
+                          }`}
+                        >
+                          <Upload
+                            className={`w-6 h-6 transition-colors ${
+                              isDragging
+                                ? "text-primary"
+                                : "text-muted-foreground/50"
+                            }`}
+                          />
+                        </div>
+                        <div className="text-center">
+                          <p className="text-sm text-foreground/70 font-medium">
+                            Drop an image here
+                          </p>
+                          <p className="text-xs text-muted-foreground/50 mt-1">
+                            or click to browse
+                          </p>
+                        </div>
+                        <p className="text-[10px] text-muted-foreground/40">
+                          JPG, PNG, WebP, GIF · max 20MB
+                        </p>
+                      </div>
+                    )}
+                  </label>
+
+                  {/* File info */}
+                  {imageFile && (
+                    <motion.div
+                      initial={{ opacity: 0, y: -4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      className="flex items-center gap-2 px-3 py-2 rounded-lg bg-muted/50 border border-border"
+                    >
+                      <ImageIcon className="w-4 h-4 text-primary flex-shrink-0" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-medium text-foreground truncate">
+                          {imageFile.name}
+                        </p>
+                        <p className="text-[10px] text-muted-foreground">
+                          {formatFileSize(imageFile.size)} ·{" "}
+                          {imageFile.type.replace("image/", "").toUpperCase()}
+                        </p>
+                      </div>
+                    </motion.div>
+                  )}
+
+                  {!imageFile && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="w-full gap-2 border-border text-muted-foreground hover:text-foreground"
+                    >
+                      <Upload className="w-4 h-4" /> Browse Files
+                    </Button>
+                  )}
+
+                  <Button
+                    data-ocid="demo.analyze_image.button"
+                    onClick={handleAnalyzeImage}
+                    disabled={imageLoading || !imageFile}
+                    className="btn-primary w-full gap-2"
+                  >
+                    {imageLoading ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" /> Analyzing
+                        Image...
+                      </>
+                    ) : (
+                      <>
+                        <ImageIcon className="w-4 h-4" /> Analyze Image with AI
+                      </>
+                    )}
+                  </Button>
+
+                  <p className="text-[10px] text-muted-foreground/50 text-center">
+                    Supports screenshots, news article images, social media
+                    posts, and photos. AI detects manipulation and fact-checks
+                    embedded text.
+                  </p>
+                </div>
+              </div>
+
+              {/* Right: Results */}
+              <div className="glass-card rounded-2xl p-6 min-h-[320px] flex flex-col border border-border">
+                <span className="text-xs font-semibold uppercase tracking-widest text-muted-foreground mb-4">
+                  Image Analysis Results
+                </span>
+                <AnimatePresence mode="wait">
+                  {imageLoading && (
+                    <motion.div
+                      key="loading"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      data-ocid="demo.image.loading_state"
+                      className="flex-1 flex flex-col items-center justify-center gap-4"
+                    >
+                      <div className="relative">
+                        <div className="w-16 h-16 rounded-full border-2 border-primary/20 animate-spin-slow" />
+                        <div
+                          className="absolute inset-2 rounded-full border-2 border-t-primary border-r-transparent border-b-transparent border-l-transparent"
+                          style={{ animation: "spin 0.8s linear infinite" }}
+                        />
+                        <ImageIcon className="absolute inset-0 m-auto w-6 h-6 text-primary" />
+                      </div>
+                      <p className="text-sm text-muted-foreground animate-pulse">
+                        Gemini Vision is analyzing...
+                      </p>
+                    </motion.div>
+                  )}
+                  {!imageLoading && !imageResult && (
+                    <motion.div
+                      key="empty"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      data-ocid="demo.image.empty_state"
+                      className="flex-1 flex flex-col items-center justify-center gap-3 text-center"
+                    >
+                      <div className="w-16 h-16 rounded-full bg-muted flex items-center justify-center">
+                        <ImageIcon className="w-7 h-7 text-muted-foreground/40" />
+                      </div>
+                      <p className="text-sm text-muted-foreground">
+                        Upload an image and click Analyze
+                      </p>
+                      <p className="text-xs text-muted-foreground/50">
+                        Powered by Gemini Vision API
+                      </p>
+                    </motion.div>
+                  )}
+                  {!imageLoading && imageResult && (
+                    <motion.div
+                      key="result"
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      className="flex-1 space-y-3"
+                    >
+                      <ResultCard
+                        result={imageResult}
+                        onReset={() => {
+                          setImageResult(null);
+                          setImageAnalysisNote(null);
+                        }}
+                      />
+                      {imageAnalysisNote && (
+                        <motion.p
+                          initial={{ opacity: 0 }}
+                          animate={{ opacity: 1 }}
+                          transition={{ delay: 0.3 }}
+                          className="text-xs italic text-muted-foreground/70 px-1"
+                        >
+                          🖼{" "}
+                          <span className="font-medium">Image integrity:</span>{" "}
+                          {imageAnalysisNote}
+                        </motion.p>
+                      )}
                     </motion.div>
                   )}
                 </AnimatePresence>
